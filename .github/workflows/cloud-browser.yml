@@ -161,11 +161,12 @@ jobs:
           if [ "$RECORD_MIN" -gt 30 ]; then RECORD_MIN=30; fi
           if [ "$RECORD_MIN" -lt 1 ]; then RECORD_MIN=1; fi
           echo "Recording display :99 for $RECORD_MIN minutes (full browser UI)"
-          timeout $(( RECORD_MIN * 60 + 30 )) ffmpeg -y \
+          timeout $(( RECORD_MIN * 60 + 60 )) ffmpeg -y \
             -f x11grab -video_size 1920x1080 -framerate 12 -i :99 \
+            -t $(( RECORD_MIN * 60 )) \
             -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p \
-            cloud-browser-recording.mp4
-          ls -lh cloud-browser-recording.mp4
+            cloud-browser-recording.mp4 || echo "ffmpeg ended (timeout backstop)"
+          ls -lh cloud-browser-recording.mp4 || true
 
       - name: Upload screen recording
         if: always()
@@ -184,6 +185,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Keep session alive (auto shutdown)
+        if: always()
         env:
           CB_MINUTES: ${{ steps.params.outputs.minutes }}
           CB_RECORD_MINUTES: ${{ steps.params.outputs.record }}
