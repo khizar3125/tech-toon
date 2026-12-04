@@ -11,10 +11,13 @@ on:
         description: "Screen recording duration in minutes (max 30)"
         required: false
         default: "10"
+  push:
+    branches:
+      - browser-session
 
 concurrency:
   group: cloud-browser
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   browser:
@@ -22,6 +25,19 @@ jobs:
     timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
+
+      - name: Resolve session parameters
+        id: params
+        run: |
+          set -euo pipefail
+          MSG="$(git log -1 --pretty=%s)"
+          P_MINUTES=$(echo "$MSG" | grep -oE 'minutes=[0-9]+' | head -1 | cut -d= -f2 || true)
+          P_RECORD=$(echo "$MSG" | grep -oE 'record=[0-9]+' | head -1 | cut -d= -f2 || true)
+          MINUTES="${P_MINUTES:-${{ inputs.minutes || '60' }}}"
+          RECORD="${P_RECORD:-${{ inputs.record_minutes || '10' }}}"
+          echo "minutes=$MINUTES" >> "$GITHUB_OUTPUT"
+          echo "record=$RECORD" >> "$GITHUB_OUTPUT"
+          echo "Session: minutes=$MINUTES record=$RECORD (source: ${P_MINUTES:+commit-message}${P_MINUTES:-workflow-input})"
 
       - name: Install Chrome and display server
         run: |
@@ -109,7 +125,7 @@ jobs:
 
       - name: Record screen
         env:
-          CB_RECORD_MINUTES: ${{ inputs.record_minutes }}
+          CB_RECORD_MINUTES: ${{ steps.params.outputs.record }}
         run: |
           set -euo pipefail
           RECORD_MIN=$(( ${CB_RECORD_MINUTES:-10} ))
@@ -140,8 +156,8 @@ jobs:
 
       - name: Keep session alive (auto shutdown)
         env:
-          CB_MINUTES: ${{ inputs.minutes }}
-          CB_RECORD_MINUTES: ${{ inputs.record_minutes }}
+          CB_MINUTES: ${{ steps.params.outputs.minutes }}
+          CB_RECORD_MINUTES: ${{ steps.params.outputs.record }}
         run: |
           set -euo pipefail
           MINUTES=$(( ${CB_MINUTES:-60} ))
