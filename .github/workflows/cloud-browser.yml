@@ -135,6 +135,14 @@ jobs:
           echo "Tunnel kind: $TUNNEL_KIND"
           echo "TUNNEL_URL=$TUNNEL_URL" | tee -a "$GITHUB_ENV"
           echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_STEP_SUMMARY"
+          echo "$TUNNEL_URL" > tunnel-url.txt
+
+      - name: Publish tunnel URL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tunnel-url
+          path: tunnel-url.txt
+          retention-days: 1
 
       - name: Self-test over tunnel
         env:
