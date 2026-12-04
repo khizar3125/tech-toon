@@ -29,6 +29,7 @@ import os
 import secrets
 import time
 from datetime import datetime, timezone
+from urllib.parse import urlsplit
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
@@ -108,9 +109,9 @@ def rewrite_targets(body: bytes, base: str) -> bytes:
     except (ValueError, UnicodeDecodeError):
         return body
     if "webSocketDebuggerUrl" in data:
+        upstream_path = urlsplit(data["webSocketDebuggerUrl"]).path
         data["webSocketDebuggerUrl"] = (
-            f"wss://{base.split('://', 1)[-1]}"
-            f"{data['webSocketDebuggerUrl'].split('9222', 1)[-1]}?token={SESSION_TOKEN}"
+            f"wss://{base.split('://', 1)[-1]}{upstream_path}?token={SESSION_TOKEN}"
         )
         return json.dumps(data).encode()
     return body
@@ -133,7 +134,7 @@ async def forward_http(request: web.Request) -> web.Response:
     qs = f"?{request.rel_url.query_string}" if request.rel_url.query_string else ""
     url = f"{CDP_UPSTREAM}{path}{qs}"
     async with ClientSession(timeout=ClientTimeout(total=30)) as session:
-        async with session.get(url, headers={"Host": "127.0.0.1"}) as upstream:
+        async with session.get(url, headers={"Host": "127.0.0.1:9222"}) as upstream:
             body = await upstream.read()
             if upstream.status == 200 and "json" in upstream.headers.get("Content-Type", ""):
                 body = rewrite_targets(body, public_base(request))
