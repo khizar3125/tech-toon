@@ -2,32 +2,81 @@
 """Token-authenticated HTTP + WebSocket proxy in front of Chrome DevTools (CDP).
 
 Listens on 0.0.0.0:8080. Forwards requests/WebSocket connections to
-Chrome's DevTools endpoint on 127.0.0.1:9222, but only when the caller
-presents the shared token via ?token=... or the X-CB-Token header.
-Rewrites webSocketDebuggerUrl so remote agents get a URL that points
-back through the public tunnel with the token already attached.
+Chrome's DevTools endpoint on 127.0.0.1:9222, but only for authorized callers:
+
+  1. ?token=... or X-CB-Token matching CB_TOKEN (the run's CI token) or the
+     in-memory SESSION_TOKEN issued to a client after a successful proof, or
+  2. X-CB-Proof naming a git branch in CB_REPO that (a) exists on GitHub,
+     (b) was committed within CB_PROOF_MAX_AGE seconds (committer date), and
+     (c) has never been used before (single use). Only someone with write
+     access to the repo can create such a branch.
+
+Rewrites webSocketDebuggerUrl so remote agents get a URL that points back
+through the public tunnel with the session token already attached.
 """
 
 import asyncio
 import json
 import os
-import sys
+import secrets
+import time
+from datetime import datetime, timezone
 
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
-TOKEN = os.environ["CB_TOKEN"]
+TOKEN = os.environ.get("CB_TOKEN", "")
+REPO = os.environ.get("CB_REPO", "")
+API_BASE = os.environ.get("CB_API_BASE", "https://api.github.com")
+PROOF_MAX_AGE = int(os.environ.get("CB_PROOF_MAX_AGE", "120"))
 UPSTREAM = os.environ.get("CB_UPSTREAM", "http://127.0.0.1:9222")
 PORT = int(os.environ.get("CB_PORT", "8080"))
 
-URL_FIELDS = ("webSocketDebuggerUrl",)
+SESSION_TOKEN = secrets.token_urlsafe(32)
+USED_PROOFS: set = set()
 
 
-def authorized(request: web.Request) -> bool:
+def _commit_age_seconds(iso_date: str) -> float:
+    commit_time = datetime.fromisoformat(iso_date.replace("Z", "+00:00"))
+    return (datetime.now(timezone.utc) - commit_time).total_seconds()
+
+
+async def proof_authorized(proof: str) -> bool:
+    if not proof or not REPO or proof in USED_PROOFS:
+        return False
+    headers = {"User-Agent": "cloud-browser-proxy"}
+    if TOKEN:
+        headers["Authorization"] = f"Bearer {TOKEN}"
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=15)) as session:
+            async with session.get(
+                f"{API_BASE}/repos/{REPO}/branches/{proof}", headers=headers
+            ) as resp:
+                if resp.status != 200:
+                    return False
+                commit_date = (await resp.json())["commit"]["commit"]["committer"]["date"]
+    except Exception:
+        return False
+    try:
+        age = _commit_age_seconds(commit_date)
+    except Exception:
+        return False
+    if age < 0 or age > PROOF_MAX_AGE:
+        return False
+    USED_PROOFS.add(proof)
+    return True
+
+
+async def authorized(request: web.Request) -> bool:
     token = request.query.get("token") or request.headers.get("X-CB-Token", "")
-    return token == TOKEN
+    if (TOKEN and token == TOKEN) or (token == SESSION_TOKEN):
+        return True
+    proof = request.headers.get("X-CB-Proof", "")
+    if proof:
+        return await proof_authorized(proof)
+    return False
 
 
-def rewrite_targets(body: bytes, public_host: str) -> bytes:
+def rewrite_targets(body: bytes, public_host) -> bytes:
     """Point CDP websocket URLs at the public tunnel host with token attached."""
     if public_host is None:
         return body
@@ -35,16 +84,16 @@ def rewrite_targets(body: bytes, public_host: str) -> bytes:
         data = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         return body
-    changed = False
-    for field in URL_FIELDS:
-        if field in data:
-            data[field] = f"wss://{public_host}{data[field].split('9222', 1)[-1]}?token={TOKEN}"
-            changed = True
-    return json.dumps(data).encode() if changed else body
+    if "webSocketDebuggerUrl" in data:
+        data["webSocketDebuggerUrl"] = (
+            f"wss://{public_host}{data['webSocketDebuggerUrl'].split('9222', 1)[-1]}?token={SESSION_TOKEN}"
+        )
+        return json.dumps(data).encode()
+    return body
 
 
 async def forward_http(request: web.Request) -> web.Response:
-    if not authorized(request):
+    if not await authorized(request):
         return web.Response(status=403, text="forbidden")
     public_host = request.headers.get("X-Forwarded-Host") or request.headers.get("Host")
     url = f"{UPSTREAM}{request.rel_url.path_qs}"
@@ -71,7 +120,7 @@ async def pipe(ws_in, ws_out):
 
 
 async def forward_ws(request: web.Request) -> web.WebSocketResponse:
-    if not authorized(request):
+    if not await authorized(request):
         raise web.HTTPForbidden(text="forbidden")
     upstream_url = f"ws://127.0.0.1:9222{request.rel_url.path_qs}"
     client = web.WebSocketResponse(max_msg_size=0)
@@ -109,7 +158,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyError as exc:
-        sys.exit(f"missing required env var: {exc}")
+    main()

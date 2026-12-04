@@ -62,7 +62,8 @@ jobs:
 
       - name: Start token-protected CDP proxy
         env:
-          CB_TOKEN: ${{ secrets.CLOUD_BROWSER_TOKEN }}
+          CB_TOKEN: ${{ github.token }}
+          CB_REPO: ${{ github.repository }}
           CB_PORT: "8080"
         run: |
           set -euo pipefail
@@ -74,8 +75,6 @@ jobs:
           done
 
       - name: Start public tunnel
-        env:
-          CB_TOKEN: ${{ secrets.CLOUD_BROWSER_TOKEN }}
         run: |
           set -euo pipefail
           for attempt in 1 2 3; do
@@ -98,7 +97,7 @@ jobs:
 
       - name: Self-test over tunnel
         env:
-          CB_TOKEN: ${{ secrets.CLOUD_BROWSER_TOKEN }}
+          CB_TOKEN: ${{ github.token }}
           CB_URL: ${{ env.TUNNEL_URL }}
         run: |
           set -euo pipefail
