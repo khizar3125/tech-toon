@@ -7,6 +7,10 @@ on:
         description: "Browser session duration in minutes (max 300)"
         required: false
         default: "60"
+      record_minutes:
+        description: "Screen recording duration in minutes (max 30)"
+        required: false
+        default: "10"
 
 concurrency:
   group: cloud-browser
@@ -23,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb
+          sudo apt-get install -y -qq xvfb ffmpeg
           wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get install -y -qq /tmp/chrome.deb
           google-chrome --version
@@ -103,6 +107,29 @@ jobs:
           set -euo pipefail
           python cloud-browser/selftest.py
 
+      - name: Record screen
+        env:
+          CB_RECORD_MINUTES: ${{ inputs.record_minutes }}
+        run: |
+          set -euo pipefail
+          RECORD_MIN=$(( ${CB_RECORD_MINUTES:-10} ))
+          if [ "$RECORD_MIN" -gt 30 ]; then RECORD_MIN=30; fi
+          if [ "$RECORD_MIN" -lt 1 ]; then RECORD_MIN=1; fi
+          echo "Recording display :99 for $RECORD_MIN minutes (full browser UI)"
+          timeout $(( RECORD_MIN * 60 + 30 )) ffmpeg -y \
+            -f x11grab -video_size 1920x1080 -framerate 12 -i :99 \
+            -c:v libx264 -preset veryfast -crf 30 -pix_fmt yuv420p \
+            cloud-browser-recording.mp4
+          ls -lh cloud-browser-recording.mp4
+
+      - name: Upload screen recording
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-browser-recording
+          path: cloud-browser-recording.mp4
+          if-no-files-found: ignore
+
       - name: Upload self-test screenshot
         if: always()
         uses: actions/upload-artifact@v4
@@ -114,13 +141,17 @@ jobs:
       - name: Keep session alive (auto shutdown)
         env:
           CB_MINUTES: ${{ inputs.minutes }}
+          CB_RECORD_MINUTES: ${{ inputs.record_minutes }}
         run: |
           set -euo pipefail
           MINUTES=$(( ${CB_MINUTES:-60} ))
           if [ "$MINUTES" -gt 300 ]; then MINUTES=300; fi
           if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
-          echo "Session will run for $MINUTES minutes (max 300)"
-          sleep $(( MINUTES * 60 ))
+          RECORD_MIN=$(( ${CB_RECORD_MINUTES:-10} ))
+          REMAIN=$(( MINUTES - RECORD_MIN - 10 ))
+          if [ "$REMAIN" -lt 1 ]; then REMAIN=1; fi
+          echo "Session keeps running for $REMAIN more minutes (total target $MINUTES, max 300)"
+          sleep $(( REMAIN * 60 ))
           echo "Time limit reached, shutting down session"
           pkill -f "cloudflared tunnel" || true
           pkill -f "cdp_proxy.py" || true
