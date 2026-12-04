@@ -129,7 +129,9 @@ async def vnc_url(request: web.Request) -> web.Response:
 async def forward_http(request: web.Request) -> web.Response:
     if not await authorized(request):
         return web.Response(status=403, text="forbidden")
-    url = f"{CDP_UPSTREAM}{request.rel_url.path_qs}"
+    path = request.rel_url.path.rstrip("/") or "/"
+    qs = f"?{request.rel_url.query_string}" if request.rel_url.query_string else ""
+    url = f"{CDP_UPSTREAM}{path}{qs}"
     async with ClientSession(timeout=ClientTimeout(total=30)) as session:
         async with session.get(url, headers={"Host": "127.0.0.1"}) as upstream:
             body = await upstream.read()
@@ -234,18 +236,20 @@ def main() -> None:
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_get("/health", health)
     app.router.add_get("/vnc-url", vnc_url)
+    app.router.add_get("/vnc-url/", vnc_url)
     app.router.add_get("/screen", screen)
+    app.router.add_get("/screen/", screen)
     app.router.add_get("/vnc/websockify", forward_vnc_ws)
     app.router.add_get("/vnc/{tail:.*}", forward_vnc_http)
     app.router.add_get("/vnc", forward_vnc_http)
     app.router.add_get("/devtools/browser/{tail:.*}", forward_ws)
     app.router.add_get("/devtools/page/{tail:.*}", forward_ws)
     app.router.add_get("/devtools/{tail:.*}", forward_http)
-    app.router.add_get("/json/version", forward_http)
-    app.router.add_get("/json/list", forward_http)
-    app.router.add_get("/json/new", forward_http)
+    app.router.add_get("/json/version{slash:/?}", forward_http)
+    app.router.add_get("/json/list{slash:/?}", forward_http)
+    app.router.add_get("/json/new{slash:/?}", forward_http)
     app.router.add_get("/json/close/{tail:.*}", forward_http)
-    app.router.add_get("/json", forward_http)
+    app.router.add_get("/json{slash:/?}", forward_http)
     print("cdp-proxy: listening on 0.0.0.0:%d" % PORT, flush=True)
     web.run_app(app, host="0.0.0.0", port=PORT, print=None)
 
