@@ -57,15 +57,34 @@ def tunnel_url(run_id, refresh=False):
         data = json.load(open(CACHE))
         if data.get("run_id") == run_id and data.get("tunnel"):
             return data["tunnel"]
-    log = gh("run", "view", str(run_id), "--repo", REPO_SLUG, "--log", check=False)
     url = ""
+    log = gh("run", "view", str(run_id), "--repo", REPO_SLUG, "--log", check=False)
     for line in log.splitlines():
         if "TUNNEL_URL=" in line:
             url = line.split("TUNNEL_URL=")[-1].strip()
             break
+    if not url:
+        url = tunnel_url_from_artifact(run_id)
     if url:
         json.dump({"run_id": run_id, "tunnel": url}, open(CACHE, "w"))
     return url
+
+
+def tunnel_url_from_artifact(run_id):
+    artifacts = json.loads(
+        gh("api", f"repos/{REPO_SLUG}/actions/runs/{run_id}/artifacts", "--jq",
+           '[.artifacts[] | select(.name=="tunnel-url")][0]')
+    )
+    if not artifacts:
+        return ""
+    aid = artifacts["id"]
+    subprocess.run(
+        ["gh", "api", f"repos/{REPO_SLUG}/actions/artifacts/{aid}/zip",">", "/tmp/cb_tunnel.zip"],
+        shell=True, capture_output=True, check=False,
+    )
+    import zipfile
+    with zipfile.ZipFile("/tmp/cb_tunnel.zip") as z:
+        return z.read("tunnel-url.txt").decode().strip()
 
 
 def mint_proof():
