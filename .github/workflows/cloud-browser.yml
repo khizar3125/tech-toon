@@ -105,21 +105,34 @@ jobs:
       - name: Start public tunnel
         run: |
           set -euo pipefail
-          for attempt in 1 2 3; do
+          TUNNEL_URL=""
+          for attempt in $(seq 1 15); do
             cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
-            TUNNEL_URL=""
-            for i in $(seq 1 60); do
+            for i in $(seq 1 40); do
               TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
               [ -n "$TUNNEL_URL" ] && break
-              sleep 2
+              grep -q "provisioning failed" tunnel.log && break
+              sleep 3
             done
-            if [ -n "$TUNNEL_URL" ]; then break; fi
+            [ -n "$TUNNEL_URL" ] && break
             pkill -f "cloudflared tunnel" || true
-            sleep 5
+            sleep $(( 15 + RANDOM % 15 ))
           done
+          TUNNEL_KIND="cloudflare"
           if [ -z "$TUNNEL_URL" ]; then
-            echo "::error::Tunnel could not start"; tail -50 tunnel.log; exit 1
+            echo "cloudflared rate-limited, falling back to pinggy SSH tunnel"
+            ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=30 -p 443 \
+              -R0:127.0.0.1:8080 free.pinggy.io > pinggy.log 2>&1 &
+            for i in $(seq 1 30); do
+              TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.pinggy\.io' pinggy.log | head -1 || true)
+              [ -n "$TUNNEL_URL" ] && TUNNEL_KIND="pinggy" && break
+              sleep 3
+            done
           fi
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::Tunnel could not start"; tail -50 tunnel.log pinggy.log 2>/dev/null; exit 1
+          fi
+          echo "Tunnel kind: $TUNNEL_KIND"
           echo "TUNNEL_URL=$TUNNEL_URL" | tee -a "$GITHUB_ENV"
           echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_STEP_SUMMARY"
 
@@ -178,5 +191,6 @@ jobs:
           sleep $(( REMAIN * 60 ))
           echo "Time limit reached, shutting down session"
           pkill -f "cloudflared tunnel" || true
+          pkill -f "pinggy.io" || true
           pkill -f "cdp_proxy.py" || true
           pkill -f "remote-debugging-port" || true
