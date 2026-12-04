@@ -1,0 +1,127 @@
+name: cloud-browser
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Browser session duration in minutes (max 300)"
+        required: false
+        default: "60"
+
+concurrency:
+  group: cloud-browser
+  cancel-in-progress: false
+
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Chrome and display server
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb
+          wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get install -y -qq /tmp/chrome.deb
+          google-chrome --version
+
+      - name: Install cloudflared
+        run: |
+          set -euo pipefail
+          wget -q -O /usr/local/bin/cloudflared https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64
+          sudo chmod +x /usr/local/bin/cloudflared
+          cloudflared --version
+
+      - name: Setup Python deps
+        run: pip install -q aiohttp playwright
+
+      - name: Start headed Chrome
+        run: |
+          set -euo pipefail
+          Xvfb :99 -screen 0 1920x1080x24 &
+          sleep 2
+          export DISPLAY=:99
+          google-chrome \
+            --no-sandbox \
+            --disable-dev-shm-usage \
+            --remote-debugging-port=9222 \
+            --remote-debugging-address=127.0.0.1 \
+            --user-data-dir="$HOME/chrome-profile" \
+            --no-first-run \
+            --no-default-browser-check \
+            --window-size=1920,1080 \
+            --start-maximized \
+            about:blank &
+          for i in $(seq 1 30); do
+            curl -s http://127.0.0.1:9222/json/version && break
+            sleep 1
+          done
+
+      - name: Start token-protected CDP proxy
+        env:
+          CB_TOKEN: ${{ github.token }}
+          CB_REPO: ${{ github.repository }}
+          CB_PORT: "8080"
+        run: |
+          set -euo pipefail
+          python cloud-browser/cdp_proxy.py &
+          for i in $(seq 1 20); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8080/json/version?token=$CB_TOKEN") || true
+            [ "$code" = "200" ] && echo "proxy ready" && break
+            sleep 1
+          done
+
+      - name: Start public tunnel
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            cloudflared tunnel --url http://127.0.0.1:8080 --no-autoupdate > tunnel.log 2>&1 &
+            TUNNEL_URL=""
+            for i in $(seq 1 60); do
+              TUNNEL_URL=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+              [ -n "$TUNNEL_URL" ] && break
+              sleep 2
+            done
+            if [ -n "$TUNNEL_URL" ]; then break; fi
+            pkill -f "cloudflared tunnel" || true
+            sleep 5
+          done
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "::error::Tunnel could not start"; tail -50 tunnel.log; exit 1
+          fi
+          echo "TUNNEL_URL=$TUNNEL_URL" | tee -a "$GITHUB_ENV"
+          echo "TUNNEL_URL=$TUNNEL_URL" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Self-test over tunnel
+        env:
+          CB_TOKEN: ${{ github.token }}
+          CB_URL: ${{ env.TUNNEL_URL }}
+        run: |
+          set -euo pipefail
+          python cloud-browser/selftest.py
+
+      - name: Upload self-test screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-selftest
+          path: selftest.png
+          if-no-files-found: ignore
+
+      - name: Keep session alive (auto shutdown)
+        env:
+          CB_MINUTES: ${{ inputs.minutes }}
+        run: |
+          set -euo pipefail
+          MINUTES=$(( ${CB_MINUTES:-60} ))
+          if [ "$MINUTES" -gt 300 ]; then MINUTES=300; fi
+          if [ "$MINUTES" -lt 1 ]; then MINUTES=1; fi
+          echo "Session will run for $MINUTES minutes (max 300)"
+          sleep $(( MINUTES * 60 ))
+          echo "Time limit reached, shutting down session"
+          pkill -f "cloudflared tunnel" || true
+          pkill -f "cdp_proxy.py" || true
+          pkill -f "remote-debugging-port" || true
