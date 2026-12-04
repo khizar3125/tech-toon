@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
-"""Token-authenticated HTTP + WebSocket proxy in front of Chrome DevTools (CDP).
+"""Token-authenticated HTTP + WebSocket proxy in front of Chrome DevTools (CDP)
+and a noVNC live-view endpoint.
 
-Listens on 0.0.0.0:8080. Forwards requests/WebSocket connections to
-Chrome's DevTools endpoint on 127.0.0.1:9222, but only for authorized callers:
+Listens on 0.0.0.0:8080 and forwards:
+
+  - /json/*, /devtools/*   -> Chrome DevTools on 127.0.0.1:9222
+  - /vnc/*                 -> websockify + noVNC static files on 127.0.0.1:6080
+  - /vnc-url               -> issues a one-time live view URL (JSON)
+
+Authorization:
 
   1. ?token=... or X-CB-Token matching CB_TOKEN (the run's CI token) or the
-     in-memory SESSION_TOKEN issued to a client after a successful proof, or
+     in-memory SESSION_TOKEN issued after a successful proof.
   2. X-CB-Proof naming a git branch in CB_REPO that (a) exists on GitHub,
      (b) was committed within CB_PROOF_MAX_AGE seconds (committer date), and
      (c) has never been used before (single use). Only someone with write
      access to the repo can create such a branch.
+  3. VNC paths additionally accept VIEW_TOKEN, a separate view-only token
+     handed out through authenticated /vnc-url requests.
 
-Rewrites webSocketDebuggerUrl so remote agents get a URL that points back
-through the public tunnel with the session token already attached.
+CDP webSocketDebuggerUrl values are rewritten so remote agents get a URL that
+points back through the public tunnel with the session token already attached.
 """
 
 import asyncio
@@ -28,10 +36,12 @@ TOKEN = os.environ.get("CB_TOKEN", "")
 REPO = os.environ.get("CB_REPO", "")
 API_BASE = os.environ.get("CB_API_BASE", "https://api.github.com")
 PROOF_MAX_AGE = int(os.environ.get("CB_PROOF_MAX_AGE", "120"))
-UPSTREAM = os.environ.get("CB_UPSTREAM", "http://127.0.0.1:9222")
+CDP_UPSTREAM = os.environ.get("CB_UPSTREAM", "http://127.0.0.1:9222")
+VNC_UPSTREAM = os.environ.get("CB_VNC_UPSTREAM", "http://127.0.0.1:6080")
 PORT = int(os.environ.get("CB_PORT", "8080"))
 
 SESSION_TOKEN = secrets.token_urlsafe(32)
+VIEW_TOKEN = secrets.token_urlsafe(24)
 USED_PROOFS: set = set()
 
 
@@ -76,9 +86,22 @@ async def authorized(request: web.Request) -> bool:
     return False
 
 
-def rewrite_targets(body: bytes, public_host) -> bytes:
+async def vnc_authorized(request: web.Request) -> bool:
+    token = request.query.get("token") or request.headers.get("X-CB-Token", "")
+    if token == VIEW_TOKEN:
+        return True
+    return await authorized(request)
+
+
+def public_base(request: web.Request) -> str:
+    host = request.headers.get("X-Forwarded-Host") or request.headers.get("Host") or ""
+    proto = request.headers.get("X-Forwarded-Proto", "https")
+    return f"{proto}://{host}"
+
+
+def rewrite_targets(body: bytes, base: str) -> bytes:
     """Point CDP websocket URLs at the public tunnel host with token attached."""
-    if public_host is None:
+    if base is None:
         return body
     try:
         data = json.loads(body)
@@ -86,22 +109,32 @@ def rewrite_targets(body: bytes, public_host) -> bytes:
         return body
     if "webSocketDebuggerUrl" in data:
         data["webSocketDebuggerUrl"] = (
-            f"wss://{public_host}{data['webSocketDebuggerUrl'].split('9222', 1)[-1]}?token={SESSION_TOKEN}"
+            f"wss://{base.split('://', 1)[-1]}"
+            f"{data['webSocketDebuggerUrl'].split('9222', 1)[-1]}?token={SESSION_TOKEN}"
         )
         return json.dumps(data).encode()
     return body
 
 
+async def vnc_url(request: web.Request) -> web.Response:
+    if not await authorized(request):
+        return web.Response(status=403, text="forbidden")
+    url = (
+        f"{public_base(request)}/vnc/vnc.html"
+        f"?path=/vnc/websockify&token={VIEW_TOKEN}&autoconnect=1&resize=remote"
+    )
+    return web.json_response({"vnc_url": url})
+
+
 async def forward_http(request: web.Request) -> web.Response:
     if not await authorized(request):
         return web.Response(status=403, text="forbidden")
-    public_host = request.headers.get("X-Forwarded-Host") or request.headers.get("Host")
-    url = f"{UPSTREAM}{request.rel_url.path_qs}"
+    url = f"{CDP_UPSTREAM}{request.rel_url.path_qs}"
     async with ClientSession(timeout=ClientTimeout(total=30)) as session:
         async with session.get(url, headers={"Host": "127.0.0.1"}) as upstream:
             body = await upstream.read()
             if upstream.status == 200 and "json" in upstream.headers.get("Content-Type", ""):
-                body = rewrite_targets(body, public_host)
+                body = rewrite_targets(body, public_base(request))
             return web.Response(
                 body=body,
                 status=upstream.status,
@@ -138,6 +171,61 @@ async def forward_ws(request: web.Request) -> web.WebSocketResponse:
     return client
 
 
+async def forward_vnc_ws(request: web.Request) -> web.WebSocketResponse:
+    if not await vnc_authorized(request):
+        raise web.HTTPForbidden(text="forbidden")
+    sub = request.rel_url.path[len("/vnc/"):]
+    qs = f"?{request.rel_url.query_string}" if request.rel_url.query_string else ""
+    upstream_url = f"ws://127.0.0.1:6080/{sub}{qs}"
+    client = web.WebSocketResponse(max_msg_size=0)
+    await client.prepare(request)
+    session = ClientSession(timeout=ClientTimeout(total=None))
+    try:
+        async with session.ws_connect(
+            upstream_url, max_msg_size=0, autoping=True, heartbeat=30
+        ) as upstream:
+            await asyncio.gather(
+                pipe(client, upstream), pipe(upstream, client), return_exceptions=True
+            )
+    finally:
+        await session.close()
+    return client
+
+
+async def forward_vnc_http(request: web.Request) -> web.Response:
+    if not await vnc_authorized(request):
+        return web.Response(status=403, text="forbidden")
+    sub = request.rel_url.path[len("/vnc/"):] or ""
+    url = f"{VNC_UPSTREAM}/{sub}"
+    async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+        async with session.get(url, headers={"Host": "127.0.0.1"}) as upstream:
+            body = await upstream.read()
+            content_type = upstream.headers.get("Content-Type", "application/octet-stream")
+            return web.Response(
+                body=body,
+                status=upstream.status,
+                content_type=content_type.split(";")[0].strip(),
+            )
+
+
+async def screen(request: web.Request) -> web.Response:
+    if not await authorized(request):
+        return web.Response(status=403, text="forbidden")
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            "import", "-display", ":99", "-window", "root", "png:-",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=30)
+        if proc.returncode != 0 or not out:
+            return web.Response(status=500, text=err.decode()[:500])
+        return web.Response(body=out, content_type="image/png")
+    except FileNotFoundError:
+        return web.Response(status=500, text="imagemagick not installed")
+    except asyncio.TimeoutError:
+        return web.Response(status=504, text="screenshot timed out")
+
+
 async def health(_: web.Request) -> web.Response:
     return web.Response(text="ok")
 
@@ -145,6 +233,11 @@ async def health(_: web.Request) -> web.Response:
 def main() -> None:
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_get("/health", health)
+    app.router.add_get("/vnc-url", vnc_url)
+    app.router.add_get("/screen", screen)
+    app.router.add_get("/vnc/websockify", forward_vnc_ws)
+    app.router.add_get("/vnc/{tail:.*}", forward_vnc_http)
+    app.router.add_get("/vnc", forward_vnc_http)
     app.router.add_get("/devtools/browser/{tail:.*}", forward_ws)
     app.router.add_get("/devtools/page/{tail:.*}", forward_ws)
     app.router.add_get("/devtools/{tail:.*}", forward_http)

@@ -43,7 +43,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb ffmpeg
+          sudo apt-get install -y -qq xvfb ffmpeg x11vnc websockify novnc imagemagick
           wget -q -O /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
           sudo apt-get install -y -qq /tmp/chrome.deb
           google-chrome --version
@@ -79,6 +79,14 @@ jobs:
             curl -s http://127.0.0.1:9222/json/version && break
             sleep 1
           done
+
+      - name: Start VNC live view
+        run: |
+          set -euo pipefail
+          x11vnc -display :99 -forever -shared -nopw -listen 127.0.0.1 -rfbport 5900 > vnc.log 2>&1 &
+          websockify --web /usr/share/novnc 6080 127.0.0.1:5900 > websockify.log 2>&1 &
+          sleep 3
+          curl -s -o /dev/null -w 'novnc http: %{http_code}\n' http://127.0.0.1:6080/vnc.html
 
       - name: Start token-protected CDP proxy
         env:
